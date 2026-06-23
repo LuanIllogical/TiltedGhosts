@@ -3,8 +3,6 @@ package com.sigma.tiltedghosts
 import android.content.Context
 import android.graphics.*
 import android.util.AttributeSet
-import android.util.Log
-import android.view.SurfaceHolder
 import android.view.SurfaceView
 import kotlin.math.abs
 
@@ -334,134 +332,98 @@ class GameView @JvmOverloads constructor(
 
         return true
     }
+
     private fun updateGhosts(delta: Float) {
-        // Use local variables for faster access
-        val mazeLocal = maze
-        val tileSize = TILE_SIZE
-        val ghostList = ghosts
+        for (ghost in ghosts) {
+            ghost.decisionTimer -= delta
 
-        for (i in 0 until ghostList.size) {
-            val ghost = ghostList[i]
-
-            // Update timer
-            ghost.decisionTimer += delta
-
-            // Get current tile position
-            val col = (ghost.x / tileSize).toInt()
-            val row = (ghost.y / tileSize).toInt()
-
-            // Bounds check
-            if (row !in mazeLocal.indices || col !in mazeLocal[row].indices) {
-                continue
-            }
-
+            val col = (ghost.x / TILE_SIZE).toInt()
+            val row = (ghost.y / TILE_SIZE).toInt()
             val centerX = tileCenterX(col)
             val centerY = tileCenterY(row)
 
-            val atCenter = abs(ghost.x - centerX) < 3f && abs(ghost.y - centerY) < 3f
+            val nearCenterX = abs(ghost.x - centerX) < ghost.speed * delta * 1.5f
+            val nearCenterY = abs(ghost.y - centerY) < ghost.speed * delta * 1.5f
 
-            if (atCenter) {
+            // At an intersection (near tile center), decide next direction
+            if (nearCenterX && nearCenterY && ghost.decisionTimer <= 0f) {
                 ghost.x = centerX
                 ghost.y = centerY
 
-                if (isIntersection(ghost) && ghost.decisionTimer >= GHOST_UPDATE_INTERVAL) {
-                    val available = getAvailableDirections(ghost)
-                    val opposite = oppositeDirection(ghost.direction)
-                    val validDirections = available.filter { it != opposite }
-
-                    if (validDirections.isNotEmpty() && Math.random() < 0.7) {
-                        ghost.direction = validDirections.random()
-                    } else if (available.isNotEmpty()) {
-                        ghost.direction = available.random()
-                    }
-
-                    ghost.decisionTimer = 0f
-                }
-            }
-
-            // Calculate new position
-            var newX = ghost.x
-            var newY = ghost.y
-
-            when (ghost.direction) {
-                Direction.LEFT -> newX -= ghost.speed * delta
-                Direction.RIGHT -> newX += ghost.speed * delta
-                Direction.UP -> newY -= ghost.speed * delta
-                Direction.DOWN -> newY += ghost.speed * delta
-            }
-
-            val newCol = (newX / tileSize).toInt()
-            val newRow = (newY / tileSize).toInt()
-
-            if (newRow !in mazeLocal.indices ||
-                newCol !in mazeLocal[newRow].indices ||
-                mazeLocal[newRow][newCol] == '#') {
-
-                val available = getAvailableDirections(ghost)
                 val opposite = oppositeDirection(ghost.direction)
-                val validDirections = available.filter { it != opposite }
 
-                ghost.direction = if (validDirections.isNotEmpty()) {
-                    validDirections.random()
-                } else if (available.isNotEmpty()) {
-                    available.random()
-                } else {
-                    opposite
+                // Collect all valid directions (excluding reverse unless forced)
+                val options = Direction.values().filter { dir ->
+                    if (dir == opposite) return@filter false
+                    val testX = when (dir) {
+                        Direction.LEFT  -> centerX - TILE_SIZE
+                        Direction.RIGHT -> centerX + TILE_SIZE
+                        else            -> centerX
+                    }
+                    val testY = when (dir) {
+                        Direction.UP   -> centerY - TILE_SIZE
+                        Direction.DOWN -> centerY + TILE_SIZE
+                        else           -> centerY
+                    }
+                    val tCol = (testX / TILE_SIZE).toInt()
+                    val tRow = (testY / TILE_SIZE).toInt()
+                    tRow in maze.indices &&
+                            tCol in maze[tRow].indices &&
+                            maze[tRow][tCol] != '#'
                 }
-            } else {
-                ghost.x = newX
-                ghost.y = newY
 
-                // Snap to center
-                if (ghost.direction == Direction.LEFT || ghost.direction == Direction.RIGHT) {
-                    val currentRow = (ghost.y / tileSize).toInt()
-                    if (currentRow in mazeLocal.indices) {
-                        ghost.y = tileCenterY(currentRow)
-                    }
-                } else if (ghost.direction == Direction.UP || ghost.direction == Direction.DOWN) {
-                    val currentCol = (ghost.x / tileSize).toInt()
-                    if (currentCol in mazeLocal[0].indices) {
-                        ghost.x = tileCenterX(currentCol)
+                ghost.direction = when {
+                    options.isEmpty() -> opposite           // Dead end — reverse
+                    options.size == 1 -> options[0]        // Only one way — take it
+                    else -> {
+                        // Weighted choice: 60% chase player, 40% random
+                        val chaseDir = getBestDirectionToward(
+                            ghost.x, ghost.y, player.x, player.y, options
+                        )
+                        if (Math.random() < 0.6 && chaseDir != null) chaseDir
+                        else options.random()
                     }
                 }
+
+                // Small cooldown so ghost commits to its choice across the tile
+                ghost.decisionTimer = TILE_SIZE / ghost.speed * 0.9f
             }
+
+            // Move ghost along its current direction
+            val moveAmount = ghost.speed * delta
+            when (ghost.direction) {
+                Direction.LEFT  -> ghost.x -= moveAmount
+                Direction.RIGHT -> ghost.x += moveAmount
+                Direction.UP    -> ghost.y -= moveAmount
+                Direction.DOWN  -> ghost.y += moveAmount
+            }
+
+            // Clamp to maze bounds
+            ghost.x = ghost.x.coerceIn(TILE_SIZE / 2f, (maze[0].length - 1) * TILE_SIZE + TILE_SIZE / 2f)
+            ghost.y = ghost.y.coerceIn(TILE_SIZE / 2f, (maze.size - 1) * TILE_SIZE + TILE_SIZE / 2f)
         }
     }
 
-    // Optimize getAvailableDirections
-    private fun getAvailableDirections(ghost: Ghost): List<Direction> {
-        val options = mutableListOf<Direction>()
-        val col = (ghost.x / TILE_SIZE).toInt()
-        val row = (ghost.y / TILE_SIZE).toInt()
-
-        if (row !in maze.indices || col !in maze[row].indices) {
-            return listOf(ghost.direction)
+    private fun getBestDirectionToward(
+        fromX: Float, fromY: Float,
+        toX: Float, toY: Float,
+        options: List<Direction>
+    ): Direction? {
+        return options.minByOrNull { dir ->
+            val nextX = fromX + when (dir) {
+                Direction.LEFT  -> -TILE_SIZE.toFloat()
+                Direction.RIGHT ->  TILE_SIZE.toFloat()
+                else            -> 0f
+            }
+            val nextY = fromY + when (dir) {
+                Direction.UP   -> -TILE_SIZE.toFloat()
+                Direction.DOWN ->  TILE_SIZE.toFloat()
+                else           -> 0f
+            }
+            val dx = nextX - toX
+            val dy = nextY - toY
+            dx * dx + dy * dy   // Squared distance — no sqrt needed
         }
-
-        // Check each direction
-        if (row > 0 && maze[row - 1][col] != '#') options.add(Direction.UP)
-        if (row < maze.size - 1 && maze[row + 1][col] != '#') options.add(Direction.DOWN)
-        if (col > 0 && maze[row][col - 1] != '#') options.add(Direction.LEFT)
-        if (col < maze[row].length - 1 && maze[row][col + 1] != '#') options.add(Direction.RIGHT)
-
-        if (options.isEmpty()) {
-            options.add(oppositeDirection(ghost.direction))
-        }
-
-        return options
-    }
-    private fun isIntersection(ghost: Ghost): Boolean {
-        val available = getAvailableDirections(ghost)
-        // An intersection is when there are 3 or more directions available,
-        // or 2 directions that aren't opposite (a turn)
-        if (available.size >= 3) return true
-        if (available.size == 2) {
-            // Check if the two directions are opposite (straight line) or not (turn)
-            val dir1 = available[0]
-            val dir2 = available[1]
-            return dir1 != oppositeDirection(dir2)
-        }
-        return false
     }
 
     private fun oppositeDirection(
